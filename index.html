@@ -50,8 +50,32 @@
       .pill:hover, .pill.active { border-color: var(--accent); color: var(--accent); }
       .pill.primary { background: var(--accent); color: #06121a; border-color: var(--accent); }
       .hero {
-        display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 28px;
-        align-items: center; padding: 48px 0 36px;
+        position: relative;
+        min-height: 76vh;
+        display: flex;
+        align-items: center;
+        overflow: hidden;
+        padding: 64px 0 48px;
+        border-bottom: 1px solid var(--border);
+      }
+      .hero-video {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        z-index: 0;
+      }
+      .hero-scrim {
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(180deg, rgba(11, 15, 20, 0.58) 0%, rgba(11, 15, 20, 0.45) 50%, rgba(11, 15, 20, 0.96) 100%);
+        z-index: 1;
+      }
+      .hero-inner {
+        position: relative;
+        z-index: 2;
+        max-width: 720px;
       }
       .badge {
         display: inline-block; font-size: 12px; font-weight: 600;
@@ -128,9 +152,10 @@
       </div>
     </header>
 
-    <main class="container">
       <section class="hero">
-        <div>
+        <video class="hero-video" src="./images/ghero5.mp4" poster="./images/home1.png" autoplay loop muted playsinline></video>
+        <div class="hero-scrim"></div>
+        <div class="container hero-inner">
           <span class="badge" id="demoBadge">DEMO VISUAL ESTÁTICA · GITHUB PAGES</span>
           <h1 id="heroTitle">Alquiler de bicicletas MTB & E-Bikes en el Fin del Mundo</h1>
           <p class="subtitle" id="heroSub">
@@ -141,10 +166,9 @@
             <a href="#simulator" class="pill" id="ctaSim">Simular reserva</a>
           </div>
         </div>
-        <div class="hero-card">
-          <img src="./images/home1.png" alt="Ushuaia Bike Rental Preview" />
-        </div>
       </section>
+
+    <main class="container">
 
       <section id="catalog">
         <div class="section-head">
