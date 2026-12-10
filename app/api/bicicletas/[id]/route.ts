@@ -1,12 +1,19 @@
 import { NextResponse } from "next/server";
 import { dbConnect } from "@/lib/mongodb";
 import Bicicleta from "@/models/Bicicleta";
+import { getServerSession } from "next-auth";
+import { authOptions } from "@/lib/authOptions";
 
 export async function DELETE(
   request: Request,
   context: { params: Promise<{ id: string }> } // 1. Cambiamos el tipo a Promise
 ) {
   try {
+    const session = await getServerSession(authOptions);
+    if (!session || (session.user as any)?.role !== "admin") {
+      return NextResponse.json({ error: "No autorizado" }, { status: 401 });
+    }
+
     await dbConnect();
     
     // 2. Usamos await para obtener los params

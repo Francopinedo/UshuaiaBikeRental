@@ -3,130 +3,168 @@ import { dbConnect } from "@/lib/mongodb";
 import Reserva from "@/models/Reserva";
 import Bicicleta from "@/models/Bicicleta";
 import { Resend } from 'resend';
+import mongoose from "mongoose";
+import { randomUUID } from "crypto";
 
-// Inicializamos Resend con tu API KEY de las variables de entorno
-const resend = new Resend(process.env.RESEND_API_KEY);
+import { enviarEmailConfirmacion } from "@/lib/email";
 
 export async function POST(req: Request) {
+  await dbConnect();
+
+  const session = await mongoose.startSession();
+
   try {
-    await dbConnect();
+    session.startTransaction();
+
     const body = await req.json();
-    const { items, nombreCliente, email, fechaInicio, dias, metodoPago, total } = body;
+    const {
+      items,
+      nombreCliente,
+      email,
+      telefono,
+      alojamiento,
+      extras,
+      notasCliente,
+      fechaInicio,
+      dias,
+      modalidad,
+      metodoPago,
+      aceptoTerminos,
+    } = body;
 
-    // 1. Cálculos de fecha
+    // Validaciones básicas
+    if (!items || !Array.isArray(items) || items.length === 0) {
+      await session.abortTransaction();
+      return NextResponse.json({ error: "El carrito está vacío" }, { status: 400 });
+    }
+    if (!nombreCliente || !email || !fechaInicio) {
+      await session.abortTransaction();
+      return NextResponse.json({ error: "Faltan datos del cliente" }, { status: 400 });
+    }
+    if (aceptoTerminos !== true) {
+      await session.abortTransaction();
+      return NextResponse.json({ error: "Debes aceptar los términos y condiciones" }, { status: 400 });
+    }
+
+    const modalidadGlobal = modalidad === "MEDIO_DIA" ? "MEDIO_DIA" : "DIARIO";
+    const diasFinales = modalidadGlobal === "MEDIO_DIA" ? 1 : Math.max(1, Number(dias) || 1);
+
+    // Cálculos de fecha
     const inicio = new Date(fechaInicio);
+    if (isNaN(inicio.getTime())) {
+      await session.abortTransaction();
+      return NextResponse.json({ error: "Fecha de inicio inválida" }, { status: 400 });
+    }
     const fin = new Date(inicio);
-    fin.setDate(inicio.getDate() + Number(dias));
+    fin.setDate(inicio.getDate() + diasFinales);
 
+    const reservaGrupoId = randomUUID();
     const reservasCreadas = [];
-    const listaBicisMail = []; // Para el cuerpo del correo
+    const listaBicisMail: string[] = [];
+    const extrasLimpios = Array.isArray(extras) ? extras.map(String) : [];
+    let totalCalculado = 0;
 
-    // 2. Procesamos y validamos stock de cada item
     for (const item of items) {
-      const { bicicletaId, cantidad } = item;
-      const bici = await Bicicleta.findById(bicicletaId);
-      
-      if (!bici || bici.stock < cantidad) {
+      const { bicicletaId, cantidad, talle, modalidad: itemModalidad } = item;
+      const qty = Math.max(1, Number(cantidad) || 1);
+      const bici = await Bicicleta.findById(bicicletaId).session(session);
+
+      if (!bici) {
+        await session.abortTransaction();
+        return NextResponse.json({ error: "Bicicleta no encontrada" }, { status: 404 });
+      }
+
+      // Validar disponibilidad por fecha
+      const reservasConcurrentes = await Reserva.find({
+        bicicletaId,
+        estado: { $in: ['PENDIENTE', 'CONFIRMADA', 'ACTIVA'] },
+        $and: [
+          { fechaInicio: { $lt: fin } },
+          { fechaFin: { $gt: inicio } }
+        ]
+      }).session(session);
+
+      const ocupadas = reservasConcurrentes.reduce((acc, curr) => acc + curr.cantidad, 0);
+
+      if ((bici.stock - ocupadas) < qty) {
+        await session.abortTransaction();
         return NextResponse.json(
-          { error: `Stock insuficiente para: ${bici?.nombre || 'Bicicleta desconocida'}` },
-          { status: 400 }
+          { error: `Stock insuficiente para las fechas seleccionadas para: ${bici.nombre}` },
+          { status: 409 }
         );
       }
 
-      // 3. Crear el registro en la base de datos
-      const nuevaReserva = await Reserva.create({
-        bicicletaId,
-        cantidad,
-        nombreCliente,
-        email,
-        fechaInicio: inicio,
-        fechaFin: fin,
-        metodoPago,
-        total,
-        estado: 'ACTIVA'
-      });
+      const modItem = itemModalidad === "MEDIO_DIA" || modalidadGlobal === "MEDIO_DIA"
+        ? "MEDIO_DIA"
+        : "DIARIO";
+      const precioUnitario = modItem === "MEDIO_DIA"
+        ? Number(bici.medio || Math.round(bici.diario * 0.65))
+        : Number(bici.diario || 0);
+      const itemTotal = precioUnitario * qty * (modItem === "MEDIO_DIA" ? 1 : diasFinales);
+      totalCalculado += itemTotal;
 
-      // 4. Descontar Stock
-      await Bicicleta.findByIdAndUpdate(bicicletaId, { 
-        $inc: { stock: -Math.abs(cantidad) } 
-      });
+      // Crear el registro de reserva
+      const [nuevaReserva] = await Reserva.create(
+        [{
+          reservaGrupoId,
+          bicicletaId,
+          cantidad: qty,
+          talle: typeof talle === "string" ? talle : "",
+          modalidad: modItem,
+          nombreCliente,
+          email,
+          telefono: typeof telefono === "string" ? telefono : "",
+          alojamiento: typeof alojamiento === "string" ? alojamiento : "",
+          extras: extrasLimpios,
+          notasCliente: typeof notasCliente === "string" ? notasCliente : "",
+          fechaInicio: inicio,
+          fechaFin: fin,
+          dias: diasFinales,
+          metodoPago: metodoPago || 'WHATSAPP',
+          total: itemTotal,
+          estado: 'PENDIENTE',
+          aceptoTerminos
+        }],
+        { session }
+      );
 
       reservasCreadas.push(nuevaReserva);
-      listaBicisMail.push(`${cantidad}x ${bici.nombre}`);
+      const talleLabel = talle ? ` (Talle ${talle})` : "";
+      const modLabel = modItem === "MEDIO_DIA" ? " [5hs]" : ` [${diasFinales}d]`;
+      listaBicisMail.push(`${qty}x ${bici.nombre}${talleLabel}${modLabel}`);
     }
 
-    // 5. ENVÍO DE EMAIL AUTOMÁTICO
-    if (process.env.RESEND_API_KEY) {
-      try {
-        await resend.emails.send({
-          from: 'Ushuaia Bike Rental <onboarding@resend.dev>', // Cambia esto cuando valides tu dominio
-          to: email,
-          subject: `🚲 Reserva Confirmada - ${nombreCliente}`,
-          html: `
-            <div style="font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 600px; margin: auto; background-color: #0f172a; color: #f8fafc; padding: 40px; border-radius: 20px;">
-              <h1 style="color: #22d3ee; text-transform: uppercase; letter-spacing: -1px;">¡Tu aventura comienza!</h1>
-              <p style="font-size: 16px; color: #94a3b8;">Hola <strong>${nombreCliente}</strong>, tu reserva en Ushuaia Bike Rental ha sido confirmada con éxito.</p>
-              
-              <div style="background-color: #1e293b; padding: 20px; border-radius: 15px; margin: 20px 0; border: 1px solid #334155;">
-                <h3 style="margin-top: 0; color: #22d3ee; font-size: 12px; text-transform: uppercase;">Resumen del equipo:</h3>
-                <ul style="list-style: none; padding: 0; margin: 0; font-size: 18px;">
-                  ${listaBicisMail.map(linea => `<li style="margin-bottom: 5px;">• ${linea}</li>`).join('')}
-                </ul>
-              </div>
+    await session.commitTransaction();
 
-              <table style="width: 100%; border-collapse: collapse; color: #94a3b8; font-size: 14px;">
-                <tr>
-                  <td style="padding: 10px 0;"><strong>Fecha de Retiro:</strong></td>
-                  <td style="text-align: right; color: #f8fafc;">${inicio.toLocaleDateString('es-AR')}</td>
-                </tr>
-                <tr>
-                  <td style="padding: 10px 0;"><strong>Días de alquiler:</strong></td>
-                  <td style="text-align: right; color: #f8fafc;">${dias} día(s)</td>
-                </tr>
-                <tr>
-                  <td style="padding: 10px 0;"><strong>Método de pago:</strong></td>
-                  <td style="text-align: right; color: #f8fafc;">${metodoPago}</td>
-                </tr>
-                <tr style="font-size: 20px;">
-                  <td style="padding: 20px 0; border-top: 1px solid #334155;"><strong>TOTAL:</strong></td>
-                  <td style="padding: 20px 0; border-top: 1px solid #334155; text-align: right; color: #22d3ee; font-weight: 900;">$${total}</td>
-                </tr>
-              </table>
-
-              <p style="text-align: center; margin-top: 30px; font-size: 12px; color: #64748b;">
-                Ushuaia, Tierra del Fuego, Argentina.<br/>
-                Presenta este mail al momento del retiro.
-              </p>
-            </div>
-          `
-        });
-      } catch (mailError) {
-        console.error("Error al enviar el correo:", mailError);
-        // No devolvemos error 500 para que el usuario vea su reserva confirmada aunque el mail falle
-      }
-      console.log("Intentando enviar mail a:", email);
-console.log("Usando API KEY:", process.env.RESEND_API_KEY?.substring(0, 5) + "...");
-
-try {
-  const data = await resend.emails.send({
-    from: 'Ushuaia Bike Rental <onboarding@resend.dev>',
-    to: email, // <--- RECUERDA: Solo funcionará si pones TU mail aquí
-    subject: `🚲 Reserva Confirmada - ${nombreCliente}`,
-    html: `...` 
-  });
-  console.log("Respuesta de Resend:", data);
-} catch (error) {
-  console.error("Fallo el envío:", error);
-}
+    try {
+      await enviarEmailConfirmacion({
+        email,
+        nombreCliente,
+        listaBicisMail,
+        inicio,
+        dias: diasFinales,
+        metodoPago: metodoPago || 'WHATSAPP',
+        total: totalCalculado,
+      });
+    } catch (mailErr) {
+      console.warn("⚠️ No se pudo enviar el email de confirmación:", mailErr);
     }
 
-    return NextResponse.json({ 
-      message: "Reserva procesada y mail enviado", 
-      reservas: reservasCreadas 
-    }, { status: 201 });
+    return NextResponse.json(
+      {
+        message: "Reserva registrada correctamente",
+        reservas: reservasCreadas,
+        grupoId: reservaGrupoId,
+        total: totalCalculado,
+      },
+      { status: 201 }
+    );
 
   } catch (error: any) {
-    console.error("Error en Reserva Multi:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    await session.abortTransaction();
+    console.error("❌ Error en Reserva Multi:", error);
+    return NextResponse.json({ error: error.message || "Error interno del servidor" }, { status: 500 });
+  } finally {
+    session.endSession();
   }
 }

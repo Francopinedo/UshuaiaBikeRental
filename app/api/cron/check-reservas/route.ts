@@ -1,35 +1,40 @@
 import { NextResponse } from "next/server";
 import { dbConnect } from "@/lib/mongodb";
 import Reserva from "@/models/Reserva";
-import Bicicleta from "@/models/Bicicleta";
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
+    const cronSecret = process.env.CRON_SECRET;
+    if (cronSecret) {
+      const authHeader = req.headers.get("authorization");
+      if (authHeader !== `Bearer ${cronSecret}`) {
+        return NextResponse.json({ error: "No autorizado" }, { status: 401 });
+      }
+    }
+
     await dbConnect();
     const hoy = new Date();
 
-    // Buscar reservas expiradas que aún están ACTIVAS
-    const expiradas = await Reserva.find({ 
-      fechaFin: { $lt: hoy }, 
-      estado: 'ACTIVA' 
+    // Finalizar reservas confirmadas/activas cuya fechaFin ya expiró.
+    // Nota: la disponibilidad se calcula dinámicamente en /api/bicicletas/disponibilidad,
+    // por lo que no se debe incrementar manualmente Bicicleta.stock al finalizar.
+    const result = await Reserva.updateMany(
+      {
+        fechaFin: { $lt: hoy },
+        estado: { $in: ["ACTIVA", "CONFIRMADA"] },
+      },
+      {
+        $set: { estado: "FINALIZADA" },
+      }
+    );
+
+    return NextResponse.json({
+      ok: true,
+      finalizadas: result.modifiedCount,
+      timestamp: hoy.toISOString(),
     });
-
-    for (const res of expiradas) {
-      // 1. Devolver stock (cantidad reservada en su momento)
-      await Bicicleta.findByIdAndUpdate(res.bicicletaId, { 
-        $inc: { stock: res.cantidad || 1 } 
-      });
-
-      // 2. Finalizar reserva
-      res.estado = 'FINALIZADA';
-      await res.save();
-    }
-
-    return NextResponse.json({ 
-      message: `Stock devuelto de ${expiradas.length} reservas.` 
-    }, { status: 200 });
-
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : "Error en cron";
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

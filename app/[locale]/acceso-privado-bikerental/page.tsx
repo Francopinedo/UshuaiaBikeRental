@@ -1,17 +1,16 @@
 import { getServerSession } from "next-auth";
 import { redirect } from "next/navigation";
 import AdminForm from "@/components/AdminForm";
+import { authOptions } from "@/lib/authOptions";
 
 export default async function AdminPage() {
-  const session = await getServerSession();
+  // ✅ CORRECTO: pasar authOptions para que la sesión se resuelva correctamente
+  const session = await getServerSession(authOptions);
 
-  // 1. PROTECCIÓN: Si no hay sesión, rebota al login
+  // Si no hay sesión activa, redirigir al login
   if (!session) {
     redirect("/api/auth/signin");
   }
-
-  // 2. PROTECCIÓN EXTRA: Solo tu email (opcional pero recomendado)
-  // if (session.user?.email !== "tu-correo@gmail.com") redirect("/");
 
   return (
     <main>
